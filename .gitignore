@@ -3,6 +3,5 @@
 *.o
 *.a
 *.so
-*.onnx
 *.bin
 *.log
