@@ -25,7 +25,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j2
 ```
 
-工程使用 OpenCV 的 `videoio` GStreamer backend、OpenCL、板端 ONNX Runtime 和 SpaceMIT EP。本分支不直接调用 FFmpeg API，也不依赖 FFmpeg/libavutil；摄像头 MJPEG 解码由 GStreamer 的 K3 `spacemitdec` 完成，OpenCL 前处理接收 OpenCV 输出的 NV12。
+工程使用 OpenCV 的 `videoio` GStreamer backend、OpenCL、板端 ONNX Runtime 和 SpaceMIT EP。摄像头 MJPEG 解码由 GStreamer 的 K3 `spacemitdec` 完成，OpenCL 前处理接收 OpenCV 输出的 NV12。
 
 检查板端插件：
 
@@ -77,7 +77,6 @@ export XDG_RUNTIME_DIR=/run/user/1000
 - `--max-frames N`：预处理阶段读取 N 帧后退出；
 - `--dump-input PATH`：把第一帧的 640x640 CHW float32 输入写出；
 - `--self-test`：不打开摄像头，只初始化 OpenCL/模型并执行一次推理；
-- `--buffers N`：为兼容旧 FFmpeg 命令保留，目前 GStreamer backend 不使用该参数。
 
 ## 设计说明
 

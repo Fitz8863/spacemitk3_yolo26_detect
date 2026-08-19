@@ -114,7 +114,7 @@ struct Args {
     int camera = 1;
     std::string device;
     int width = 1280, height = 720, fps = 25;
-    int buffer_count = 1, intra_threads = 1;
+    int intra_threads = 1;
     int focus = 0, zoom = 181;
     float conf = 0.25f;
     size_t queue_depth = 3;
@@ -155,7 +155,6 @@ static void usage(const char* exe) {
               << "  --device PATH      explicit V4L2 node, overrides --camera\n"
               << "  --width N --height N --fps N\n"
               << "  --conf FLOAT       confidence threshold (default 0.25)\n"
-              << "  --buffers N        reserved for compatibility\n"
               << "  --queue-depth N    keep up to N frames per pipeline queue (default 3)\n"
               << "  --focus N          fixed manual focus (default 0; -1 unchanged)\n"
               << "  --zoom N           zoom absolute value (default 181; -1 unchanged)\n"
@@ -179,7 +178,6 @@ static bool parse(int argc, char** argv, Args& a) {
         else if (k == "--height" && (v = need(i))) a.height = std::stoi(v);
         else if (k == "--fps" && (v = need(i))) a.fps = std::stoi(v);
         else if (k == "--conf" && (v = need(i))) a.conf = std::stof(v);
-        else if (k == "--buffers" && (v = need(i))) a.buffer_count = std::stoi(v);
         else if (k == "--queue-depth" && (v = need(i))) a.queue_depth = static_cast<size_t>(std::stoul(v));
         else if (k == "--focus" && (v = need(i))) a.focus = std::stoi(v);
         else if (k == "--zoom" && (v = need(i))) a.zoom = std::stoi(v);
