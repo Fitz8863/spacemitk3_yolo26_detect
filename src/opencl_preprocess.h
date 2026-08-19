@@ -1,10 +1,9 @@
 #pragma once
 
 #include <memory>
+#include <opencv2/core/mat.hpp>
 #include <string>
 #include <vector>
-
-struct AVFrame;
 
 class OpenClPreprocessor {
 public:
@@ -19,10 +18,10 @@ public:
 
     ~OpenClPreprocessor();
     bool init(int out_width = 640, int out_height = 640);
-    // The frame must remain referenced/held until this call returns. For the
-    // K3 hardware path frame->format is expected to be AV_PIX_FMT_DRM_PRIME
-    // and frame->data[0] is an AVDRMFrameDescriptor.
-    Result preprocess(const AVFrame* frame);
+    // NV12 is a CV_8UC1 matrix with height * 3 / 2 rows. The host copy is
+    // split into Y/U/V OpenCL images; color conversion, resize, letterbox and
+    // CHW packing run in the GPU kernel.
+    Result preprocess(const cv::Mat& nv12);
     const char* device_name() const { return device_name_.c_str(); }
 
 private:

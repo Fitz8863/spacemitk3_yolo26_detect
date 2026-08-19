@@ -1,119 +1,112 @@
-# SpaceMIT K3 USB MJPEG + FFmpeg VPU + OpenCL + YOLO26
+# SpaceMIT K3 YOLO26：OpenCV + GStreamer 硬件 MJPEG 解码
 
-本目录是开发板目录 `/home/spacemit/projects/yolo26` 的本地挂载。当前实现针对 **SpaceMIT K3**，不再使用 K1 的 `VI/VDEC/JPU` API。当前板上的 USB C920 为 `/dev/video1`，而 `/dev/video0` 是 Linlon VPU 的 mem2mem 节点，不是摄像头采集节点。
+本分支 `opencv-gstreamer-k3` 使用 OpenCV 的 `VideoCapture` 打开 GStreamer pipeline。MJPEG 摄像头输入由 K3 的 `spacemitdec`（MPP/VPU 硬件解码）解码，OpenCV 从 `appsink` 读取 NV12，再交给 OpenCL 做 YOLO26 前处理。
 
 ```text
-USB 摄像头 V4L2 MJPEG 1280x720@25
-  -> FFmpeg video4linux2 输入
-  -> mjpeg_stcodec（K3 FFmpeg stcodec/VPU 硬件解码）
-  -> AV_PIX_FMT_DRM_PRIME（DMA-BUF；K3 当前返回 YUV420 三平面）
-  -> OpenCL DMA-BUF 导入 + YUV420->RGB + letterbox + /255 + HWC->CHW
+USB 摄像头 V4L2 MJPEG 1280x720@25（C920 在该分辨率通常回退到 24fps）
+  -> OpenCV VideoCapture(CAP_GSTREAMER)
+  -> v4l2src ! image/jpeg ! spacemitdec code-type=9
+  -> video/x-raw,format=NV12 ! appsink drop=true max-buffers=1
+  -> NV12 owned host copy
+  -> OpenCL：NV12->RGB + resize + letterbox + /255 + HWC->CHW
   -> SpaceMIT ONNX Runtime EP
   -> YOLO26 output0 [1,300,6]
-  -> 骰子框和类别显示
+  -> OpenCV NV12->BGR + 多类别彩色检测框
 ```
 
-模型输出每行是：
-
-```text
-x1, y1, x2, y2, confidence, class_id
-```
-
-这是 YOLO26 end-to-end 输出，程序不再执行普通 YOLO NMS。`class_id 0..5` 显示为骰子面 `1..6`。
+模型输出每行是 `x1, y1, x2, y2, confidence, class_id`。这是 YOLO26 end-to-end 输出，程序不再执行普通 YOLO NMS；`class_id 0..5` 显示为骰子面 `1..6`。
 
 ## 编译（必须在 K3 板端）
 
 ```bash
 ssh spacemit@spacemit-k3
-cd /home/spacemit/projects/yolo26
+cd ~/projects/yolo26
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j2
 ```
 
-程序依赖板端 FFmpeg 开发头文件和库，以及 FFmpeg 中的 `mjpeg_stcodec`：
+工程使用 OpenCV 的 `videoio` GStreamer backend、OpenCL、板端 ONNX Runtime 和 SpaceMIT EP。本分支不直接调用 FFmpeg API，也不依赖 FFmpeg/libavutil；摄像头 MJPEG 解码由 GStreamer 的 K3 `spacemitdec` 完成，OpenCL 前处理接收 OpenCV 输出的 NV12。
+
+检查板端插件：
 
 ```bash
-ffmpeg -hide_banner -decoders | grep mjpeg_stcodec
+gst-inspect-1.0 spacemitdec
 ```
 
-如果找不到 `mjpeg_stcodec`，程序会直接失败，不会偷偷回退到 CPU `mjpeg` 解码。
+K3 上应能看到 `image/jpeg` 输入和 `I420/NV12/NV21` 输出能力。
 
-## 模型/OpenCL 自测
+## 运行
 
-```bash
-./build/yolo26_camera --self-test --no-display
-```
-
-该命令只验证 OpenCL GPU、模型和 SpaceMIT EP，不访问摄像头，也不验证 FFmpeg VPU 解码。
-
-## 摄像头识别
+显示窗口：
 
 ```bash
+export DISPLAY=:0
+export XDG_RUNTIME_DIR=/run/user/1000
 ./build/yolo26_camera \
-  --camera 1 \
-  --width 1280 --height 720 --fps 25 \
-  --conf 0.25
+  --camera 1 --width 1280 --height 720 --fps 25 \
+  --intra-threads 4 --queue-depth 3 --conf 0.25
 ```
 
-无显示、用于测量完整采集/解码/前处理/推理吞吐：
+无显示性能测试：
 
 ```bash
 ./build/yolo26_camera \
   --camera 1 --width 1280 --height 720 --fps 25 \
-  --no-display --max-frames 250
+  --intra-threads 4 --queue-depth 3 --no-display --max-frames 250
 ```
 
-指定设备节点：
+显式指定设备：
 
 ```bash
 ./build/yolo26_camera --device /dev/video1 --width 1280 --height 720 --fps 25
 ```
 
-参数：
+当前板上的 USB C920 采集节点是 `/dev/video1`；`/dev/video0` 通常是 VPU mem2mem 节点，不是摄像头。
 
-- `--camera N`：V4L2 节点编号，默认 `1`；当前 USB C920 为 `/dev/video1`；
-- `--device PATH`：显式指定 V4L2 节点，覆盖 `--camera`；
-- `--buffers N`：FFmpeg/v4l2 的队列提示，默认 `4`；
-- `--focus N`：手动对焦，先用 `v4l2-ctl --list-ctrls` 查询；`-1` 不修改；
-- `--zoom N`：变焦，`-1` 不修改；
-- `--no-display`：不执行软件回传和 OpenCV 显示，保留高性能主路径；
-- `--max-frames N`：处理 N 帧后退出。
+## 参数
 
-## 摄像头权限
+- `--model PATH`：ONNX 模型，默认 `models/best.q.onnx`；
+- `--camera N` / `--device PATH`：摄像头节点；
+- `--width N --height N --fps N`：输入规格；请求 25fps 失败时，程序会尝试 24fps；
+- `--conf FLOAT`：置信度阈值，默认 `0.25`；
+- `--queue-depth N`：推理和显示队列深度，满时丢弃旧帧并取最新帧，范围 1..8；
+- `--focus N`：关闭自动对焦后设置固定焦距，默认 `0`；`-1` 不修改；
+- `--zoom N`：绝对变焦值，默认 `181`；`-1` 不修改；
+- `--intra-threads N`：SpaceMIT EP 的推理线程数；
+- `--no-display`：不做 NV12->BGR 和 HighGUI 显示；
+- `--max-frames N`：预处理阶段读取 N 帧后退出；
+- `--dump-input PATH`：把第一帧的 640x640 CHW float32 输入写出；
+- `--self-test`：不打开摄像头，只初始化 OpenCL/模型并执行一次推理；
+- `--buffers N`：为兼容旧 FFmpeg 命令保留，目前 GStreamer backend 不使用该参数。
 
-`spacemit` 用户需要访问 `/dev/video*`。检查：
+## 设计说明
 
-```bash
-id
-v4l2-ctl -d /dev/video0 --all
-```
+流水线分为三个阶段：
 
-如果提示 `Permission denied`，需要用户确认后在板上执行：
+1. OpenCV/GStreamer 读取 NV12并在 OpenCL 完成前处理；
+2. 单独的推理线程调用 SpaceMIT EP；
+3. 主线程负责最新推理结果、NV12 转 BGR、画框和 HighGUI 事件循环。
 
-```bash
-sudo usermod -aG video spacemit
-```
+`appsink drop=true max-buffers=1` 与应用层有限队列共同限制延迟。读取后会立即 `clone()` 成应用自有的 NV12，避免长期持有 appsink/VPU buffer 导致 `spacemitdec` 无法回收输出 buffer。
 
-然后完全退出 SSH 并重新登录。不要把 `newgrp` 后的临时 shell 当成所有服务会话都已更新。
+当前没有使用 `videoconvert ! video/x-raw,format=BGR`：在本板已验证的 GStreamer 环境中，该路径不稳定；因此只在显示阶段使用 OpenCV `cv::cvtColor(..., COLOR_YUV2BGR_NV12)`。
 
-## 显示路径和性能
+## 模型文件
 
-`--no-display` 时，解码出来的 DRM PRIME DMA-BUF 直接被 OpenCL 读取。当前 K3 `mjpeg_stcodec` 实际返回的是三平面 `DRM_FORMAT_YUV420`（Y/U/V），不是 NV12；OpenCL 根据 `AVDRMFrameDescriptor` 的真实 object fd、plane offset、pitch 创建 Y/U/V image，不假设 UV 一定紧跟在 `stride * height` 后面。
+`models/` 中包含仓库已有的 ONNX 模型：
 
-开启显示时，程序使用 `av_hwframe_transfer_data` 将硬件帧回传到软件帧，再用 OpenCV 绘制。这条路径包含额外拷贝，只用于调试显示，不用于最高帧率测试。
+- `models/best.q.onnx`
+- `models/best.int8_bbox_output_fp32_p0_train300.onnx`
 
-当前设计是单帧处理并及时释放解码帧，避免摄像头队列无限堆积。OpenCL 对 VPU 轮换的有限 DMA-BUF fd 做缓存导入，避免每帧重复执行 clImportMemoryARM。
+## 验证记录（2026-08-19）
 
-## 当前验证状态（2026-08-19）
+已在 K3 板端验证：
 
-已验证：
+- OpenCV 4.10，GStreamer backend 可用；
+- `spacemitdec` 可用，MJPEG 硬件解码输出 NV12；
+- OpenCV GStreamer pipeline 可以打开 `/dev/video1`，1280x720 请求 25fps 时实际回退到 24fps；
+- OpenCL GPU 为 PowerVR B-Series BXM-4-64；
+- SpaceMIT EP 模型自测可通过；
+- 本分支在板端成功编译。
 
-- K3 板端 FFmpeg 为 `8.0.1`，编译配置启用了 `stcodec`；
-- 板端存在 `mjpeg_stcodec`；
-- K3 FFmpeg 头文件和 `libavcodec/libavformat/libavutil` 开发链接库可用；
-- 工程已移除 K1 MPP 源码和 `spacemit_mpp` 链接；
-- K3 板端 Release 编译通过；
-- OpenCL GPU 为 `PowerVR B-Series BXM-4-64`；
-- SpaceMIT EP 模型自测通过。
-
-已完成真实摄像头端到端验证：新的 SSH 会话中 `spacemit` 已属于 `video` 组；`/dev/video0` 是 VPU mem2mem 节点，USB C920 采集使用 `/dev/video1`；FFmpeg `mjpeg_stcodec` 已输出 DRM PRIME YUV420，OpenCL 导入和 YOLO26 推理链路可连续运行。
+还需要在最终提交前用最新 `clone()` 修复重新做一次长时间端到端测试；模型检测结果需以实际摄像头画面为准。
