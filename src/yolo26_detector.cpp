@@ -19,14 +19,20 @@ struct Yolo26Detector::Impl {
 Yolo26Detector::Yolo26Detector() = default;
 Yolo26Detector::~Yolo26Detector() = default;
 
-bool Yolo26Detector::init(const std::string& model_path, int intra_threads) {
+bool Yolo26Detector::init(const std::string& model_path, int intra_threads,
+                          const std::string& ep_affinity) {
     try {
         impl_ = std::make_unique<Impl>();
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(std::max(1, intra_threads));
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         std::unordered_map<std::string, std::string> ep_options;
-        ep_options["SPACEMIT_EP_INTRA_THREAD_NUM"] = std::to_string(std::max(1, intra_threads));
+        const int ep_threads = std::max(1, intra_threads);
+        ep_options["SPACEMIT_EP_INTRA_THREAD_NUM"] = std::to_string(ep_threads);
+        if (!ep_affinity.empty()) {
+            ep_options["SPACEMIT_EP_INTRA_THREAD_AFFINITY"] = ep_affinity;
+            std::cout << "SpaceMIT EP affinity: " << ep_affinity << "\n";
+        }
         Ort::SessionOptionsSpaceMITEnvInit(opts, ep_options);
         impl_->session = std::make_unique<Ort::Session>(impl_->env, model_path.c_str(), opts);
         Ort::AllocatorWithDefaultOptions allocator;

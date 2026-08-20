@@ -44,7 +44,8 @@ export DISPLAY=:0
 export XDG_RUNTIME_DIR=/run/user/1000
 ./build/yolo26_camera \
   --camera 1 --width 1280 --height 720 --fps 25 \
-  --intra-threads 4 --queue-depth 3 --conf 0.25
+  --intra-threads 4 --ep-affinity "8;9;10;11" \
+  --queue-depth 3 --conf 0.25
 ```
 
 无显示性能测试：
@@ -73,6 +74,7 @@ export XDG_RUNTIME_DIR=/run/user/1000
 - `--focus N`：关闭自动对焦后设置固定焦距，默认 `0`；`-1` 不修改；
 - `--zoom N`：绝对变焦值，默认 `181`；`-1` 不修改；
 - `--intra-threads N`：SpaceMIT EP 的推理线程数；
+- `--ep-affinity LIST`：可选的 SpaceMIT EP 线程核绑定列表，例如 `8;9;10;11`；数量必须等于 `--intra-threads`；
 - `--no-display`：不做 NV12->BGR 和 HighGUI 显示；
 - `--max-frames N`：预处理阶段读取 N 帧后退出；
 - `--dump-input PATH`：把第一帧的 640x640 CHW float32 输入写出；

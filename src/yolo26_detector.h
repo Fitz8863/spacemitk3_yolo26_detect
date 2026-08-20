@@ -13,7 +13,8 @@ class Yolo26Detector {
 public:
     Yolo26Detector();
     ~Yolo26Detector();
-    bool init(const std::string& model_path, int intra_threads = 1);
+    bool init(const std::string& model_path, int intra_threads = 1,
+              const std::string& ep_affinity = {});
     std::vector<Detection> infer(const float* data, size_t count, float conf_threshold,
                                  float scale, int pad_x, int pad_y,
                                  int image_width, int image_height);
