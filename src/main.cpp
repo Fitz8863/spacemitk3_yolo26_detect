@@ -286,8 +286,8 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> abort{false};
-    std::atomic<bool> preprocess_done{false};
     std::atomic<bool> inference_done{false};
+    std::atomic<bool> camera_stop{false};
     FrameQueue<PreparedFrame> prepared_queue(a.queue_depth);
     FrameQueue<InferenceResult> result_queue(a.queue_depth);
     Stats stats;
@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
     std::thread preprocess_thread([&] {
         uint64_t id = 0;
         int timeout_count = 0;
-        while (!abort.load() &&
+        while (!abort.load() && !camera_stop.load() &&
                (a.max_frames <= 0 || static_cast<int>(id) < a.max_frames)) {
             auto nv12 = std::make_shared<cv::Mat>();
             if (!camera.read(*nv12, 1000)) {
@@ -335,7 +335,6 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        preprocess_done.store(true);
         prepared_queue.close();
     });
 
@@ -432,13 +431,17 @@ int main(int argc, char** argv) {
         if (abort.load()) break;
     }
 
-    // Ctrl-C/q/exception: stop capture and wake all stages. Normal max-frames
-    // drains both queues before reaching this point.
-    if (abort.load()) {
-        prepared_queue.close();
-        result_queue.close();
-        camera.close();
-    }
+    // Ctrl-C/q/exception: request all stages to stop and wake queue waiters.
+    // Do not call VideoCapture::release() while the producer may still be in
+    // VideoCapture::read(). OpenCV's GStreamer backend is not safe for a
+    // concurrent read()/release(); on K3 this can leave spacemitdec's VPU
+    // output queue in an invalid state (queueBuffer EINVAL) or block teardown.
+    // The producer owns read(), so let it leave read() and join it first, then
+    // release the capture from this thread.
+    camera_stop.store(true);
+    abort.store(true);
+    prepared_queue.close();
+    result_queue.close();
     if (preprocess_thread.joinable()) preprocess_thread.join();
     if (inference_thread.joinable()) inference_thread.join();
     camera.close();

@@ -106,7 +106,7 @@ zoom_absolute = 181
 2. 单独的 SpaceMIT EP YOLO26 推理线程；
 3. 主线程负责 NV12 转 BGR、绘制检测框和 OpenCV HighGUI 显示。
 
-两个队列都是有界队列，`--queue-depth N` 默认是 3。队列满时丢弃旧帧，
+两个队列都是有界队列，`--queue-depth N` 默认是 3。采集线程退出并 join 后才释放 VideoCapture，避免 `read()` 与 `release()` 并发。队列满时丢弃旧帧，
 消费者取最新帧，避免推理速度低于摄像头时延迟无限累积。摄像头驱动可能把
 25 fps 协商为 24 fps；`GStreamer camera opened` 日志中的值是实际协商结果。
 
@@ -137,8 +137,8 @@ sudo usermod -aG video spacemit
   SpaceMIT EP 推理均执行；
 - 该次短测统计：`prepared=30`、`infer=28`、`display=26`，前处理平均约
   `5.82 ms`，推理平均约 `36.21 ms`；
-- 首次尝试 25 fps caps 时 GStreamer 因摄像头不支持精确 25 fps 自动失败，
-  程序随后回退到 24 fps；这是预期兼容逻辑。
+- C920 在 1280x720 下请求 25 fps 时直接使用 24 fps，不再先创建失败的
+  `spacemitdec` pipeline；这样可以减少 K3 MPP decoder 重建风险。
 
 当前未在本次任务中完成带显示器的长时间稳定性测试；短测末尾仍出现一次
 `spacemitdec queueBuffer ... Invalid argument`，需要在板端长时间运行时继续观察
