@@ -1,5 +1,5 @@
 #include "ffmpeg_camera.h"
-#include "opencl_preprocess.h"
+#include "opencv_rvv_preprocess.h"
 #include "yolo26_detector.h"
 
 #include <opencv2/highgui.hpp>
@@ -103,7 +103,7 @@ struct PreparedFrame {
     uint64_t id = 0;
     int width = 0;
     int height = 0;
-    OpenClPreprocessor::Result prep;
+    OpenCvRvvPreprocessor::Result prep;
     std::shared_ptr<cv::Mat> bgr;
 };
 
@@ -169,7 +169,7 @@ static void usage(const char* exe) {
               << "  --no-display       run pipeline without window\n"
               << "  --max-frames N     stop after N frames enter preprocess (0=unlimited)\n"
               << "  --dump-input PATH  dump first preprocessed tensor as float32\n"
-              << "  --self-test        initialize OpenCL and model, run one inference\n";
+              << "  --self-test        initialize OpenCV RVV and model, run one inference\n";
 }
 
 static bool parse(int argc, char** argv, Args& a) {
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    OpenClPreprocessor pre;
+    OpenCvRvvPreprocessor pre;
     if (!pre.init()) return 4;
     Yolo26Detector detector;
     if (!detector.init(a.model, a.intra_threads)) return 5;
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
     Stats stats;
     const auto start = Clock::now();
 
-    // Thread 1: FFmpeg+K3 VPU latest-frame capture and OpenCL preprocess.
+    // Thread 1: FFmpeg+K3 VPU latest-frame capture and OpenCV RVV preprocess.
     std::thread preprocess_thread([&] {
         uint64_t id = 0;
         int timeout_count = 0;
