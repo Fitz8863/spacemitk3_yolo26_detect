@@ -1,4 +1,4 @@
-#include "ffmpeg_camera.h"
+#include "gstreamer_camera.h"
 #include "opencv_rvv_preprocess.h"
 #include "yolo26_detector.h"
 
@@ -25,10 +25,6 @@
 #include <vector>
 #include <deque>
 
-extern "C" {
-#include <libavutil/frame.h>
-#include <libavutil/pixfmt.h>
-}
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -104,14 +100,14 @@ struct PreparedFrame {
     int width = 0;
     int height = 0;
     OpenCvRvvPreprocessor::Result prep;
-    std::shared_ptr<cv::Mat> bgr;
+    std::shared_ptr<cv::Mat> nv12;
 };
 
 struct InferenceResult {
     uint64_t id = 0;
     int width = 0;
     int height = 0;
-    std::shared_ptr<cv::Mat> bgr;
+    std::shared_ptr<cv::Mat> nv12;
     std::vector<Detection> detections;
 };
 
@@ -120,7 +116,8 @@ struct Args {
     int camera = 1;
     std::string device;
     int width = 1280, height = 720, fps = 25;
-    int buffer_count = 1, intra_threads = 1;
+    int intra_threads = 1;
+    std::string ep_affinity;
     int focus = 0, zoom = 181;
     float conf = 0.25f;
     size_t queue_depth = 3;
@@ -161,11 +158,11 @@ static void usage(const char* exe) {
               << "  --device PATH      explicit V4L2 node, overrides --camera\n"
               << "  --width N --height N --fps N\n"
               << "  --conf FLOAT       confidence threshold (default 0.25)\n"
-              << "  --buffers N        FFmpeg input queue hint (default 1)\n"
               << "  --queue-depth N    keep up to N frames per pipeline queue (default 3)\n"
               << "  --focus N          fixed manual focus (default 0; -1 unchanged)\n"
               << "  --zoom N           zoom absolute value (default 181; -1 unchanged)\n"
               << "  --intra-threads N  SpaceMIT EP threads (default 1)\n"
+              << "  --ep-affinity LIST bind EP threads to cores, e.g. 8;9;10;11\n"
               << "  --no-display       run pipeline without window\n"
               << "  --max-frames N     stop after N frames enter preprocess (0=unlimited)\n"
               << "  --dump-input PATH  dump first preprocessed tensor as float32\n"
@@ -185,11 +182,11 @@ static bool parse(int argc, char** argv, Args& a) {
         else if (k == "--height" && (v = need(i))) a.height = std::stoi(v);
         else if (k == "--fps" && (v = need(i))) a.fps = std::stoi(v);
         else if (k == "--conf" && (v = need(i))) a.conf = std::stof(v);
-        else if (k == "--buffers" && (v = need(i))) a.buffer_count = std::stoi(v);
         else if (k == "--queue-depth" && (v = need(i))) a.queue_depth = static_cast<size_t>(std::stoul(v));
         else if (k == "--focus" && (v = need(i))) a.focus = std::stoi(v);
         else if (k == "--zoom" && (v = need(i))) a.zoom = std::stoi(v);
         else if (k == "--intra-threads" && (v = need(i))) a.intra_threads = std::stoi(v);
+        else if (k == "--ep-affinity" && (v = need(i))) a.ep_affinity = v;
         else if (k == "--max-frames" && (v = need(i))) a.max_frames = std::stoi(v);
         else if (k == "--no-display") a.no_display = true;
         else if (k == "--dump-input" && (v = need(i))) a.dump_input = v;
@@ -197,6 +194,32 @@ static bool parse(int argc, char** argv, Args& a) {
         else { std::cerr << "Unknown or incomplete option: " << k << "\n"; usage(argv[0]); return false; }
     }
     a.queue_depth = std::clamp<size_t>(a.queue_depth, 1, 8);
+    if (a.intra_threads < 1) {
+        std::cerr << "--intra-threads must be >= 1\n";
+        return false;
+    }
+    if (!a.ep_affinity.empty()) {
+        std::size_t count = 1;
+        for (char c : a.ep_affinity) {
+            if (c == ';') ++count;
+            else if (c < '0' || c > '9') {
+                std::cerr << "--ep-affinity must be a semicolon-separated list of core IDs, "
+                             "for example 8;9;10;11\n";
+                return false;
+            }
+        }
+        if (a.ep_affinity.front() == ';' || a.ep_affinity.back() == ';' ||
+            a.ep_affinity.find(";;") != std::string::npos) {
+            std::cerr << "--ep-affinity contains an empty core ID\n";
+            return false;
+        }
+        if (count != static_cast<std::size_t>(a.intra_threads)) {
+            std::cerr << "--ep-affinity contains " << count
+                      << " core IDs, but --intra-threads is " << a.intra_threads
+                      << "; the counts must match\n";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -244,40 +267,6 @@ static void draw_detections(cv::Mat& bgr, const std::vector<Detection>& ds) {
     }
 }
 
-static std::shared_ptr<cv::Mat> toBgr(const FfmpegMjpegCamera& camera,
-                                      const std::shared_ptr<AVFrame>& frame,
-                                      int width, int height) {
-    if (!frame) return {};
-    AVFrame* sw = av_frame_alloc();
-    if (!sw) return {};
-    DecodedFrame decoded;
-    decoded.frame = frame.get();
-    decoded.width = width;
-    decoded.height = height;
-    decoded.pixel_format = frame->format;
-    const bool ok = camera.copyToSoftware(decoded, sw);
-    auto bgr = std::make_shared<cv::Mat>();
-    if (ok) {
-        const auto pf = static_cast<AVPixelFormat>(sw->format);
-        if (pf == AV_PIX_FMT_NV12) {
-            cv::Mat nv12(height * 3 / 2, sw->linesize[0], CV_8UC1, sw->data[0]);
-            cv::cvtColor(nv12, *bgr, cv::COLOR_YUV2BGR_NV12);
-        } else if (pf == AV_PIX_FMT_YUV420P) {
-            cv::Mat yuv(height * 3 / 2, width, CV_8UC1);
-            for (int y = 0; y < height; ++y)
-                std::memcpy(yuv.ptr(y), sw->data[0] + y * sw->linesize[0], width);
-            uint8_t* uv = yuv.data + width * height;
-            for (int y = 0; y < height / 2; ++y)
-                std::memcpy(uv + y * width / 2, sw->data[1] + y * sw->linesize[1], width / 2);
-            uv += width * height / 4;
-            for (int y = 0; y < height / 2; ++y)
-                std::memcpy(uv + y * width / 2, sw->data[2] + y * sw->linesize[2], width / 2);
-            cv::cvtColor(yuv, *bgr, cv::COLOR_YUV2BGR_I420);
-        }
-    }
-    av_frame_free(&sw);
-    return bgr->empty() ? std::shared_ptr<cv::Mat>() : bgr;
-}
 
 } // namespace
 
@@ -295,7 +284,7 @@ int main(int argc, char** argv) {
     OpenCvRvvPreprocessor pre;
     if (!pre.init()) return 4;
     Yolo26Detector detector;
-    if (!detector.init(a.model, a.intra_threads)) return 5;
+    if (!detector.init(a.model, a.intra_threads, a.ep_affinity)) return 5;
     if (a.self_test) {
         std::vector<float> zeros(3 * 640 * 640, 0.0f);
         try {
@@ -308,9 +297,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    FfmpegMjpegCamera camera;
+    GstreamerMjpegCamera camera;
     if (!camera.open(a.camera, a.device, a.width, a.height, a.fps,
-                     a.buffer_count, a.focus, a.zoom)) {
+                     a.focus, a.zoom)) {
         std::cerr << "Camera open failed.\n";
         return 3;
     }
@@ -326,23 +315,25 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> abort{false};
-    std::atomic<bool> preprocess_done{false};
     std::atomic<bool> inference_done{false};
+    std::atomic<bool> camera_stop{false};
     FrameQueue<PreparedFrame> prepared_queue(a.queue_depth);
     FrameQueue<InferenceResult> result_queue(a.queue_depth);
     Stats stats;
     const auto start = Clock::now();
 
-    // Thread 1: FFmpeg+K3 VPU latest-frame capture and OpenCV RVV preprocess.
+    // Thread 1: OpenCV VideoCapture -> GStreamer -> K3 spacemitdec -> NV12,
+    // followed by OpenCV-RVV preprocessing. appsink keeps only the newest frame.
     std::thread preprocess_thread([&] {
         uint64_t id = 0;
         int timeout_count = 0;
-        while (!abort.load() && (a.max_frames <= 0 || static_cast<int>(id) < a.max_frames)) {
-            DecodedFrame decoded;
-            if (!camera.read(decoded, 100)) {
+        while (!abort.load() && !camera_stop.load() &&
+               (a.max_frames <= 0 || static_cast<int>(id) < a.max_frames)) {
+            auto nv12 = std::make_shared<cv::Mat>();
+            if (!camera.read(*nv12, 1000)) {
                 if (abort.load()) break;
                 if (++timeout_count >= 10) {
-                    std::cerr << "Camera read timeout/error in preprocess stage\n";
+                    std::cerr << "Camera read timeout/error in GStreamer stage\n";
                     abort.store(true);
                     break;
                 }
@@ -351,24 +342,12 @@ int main(int argc, char** argv) {
             timeout_count = 0;
             auto packet = std::make_shared<PreparedFrame>();
             packet->id = id++;
-            packet->width = decoded.width;
-            packet->height = decoded.height;
-            std::shared_ptr<AVFrame> hw_frame(decoded.frame, [](AVFrame* f) { av_frame_free(&f); });
-            decoded.frame = nullptr;
+            packet->width = nv12->cols;
+            packet->height = (nv12->rows * 2) / 3;
+            packet->nv12 = std::move(nv12);
             try {
                 const auto t0 = Clock::now();
-                packet->prep = pre.preprocess(hw_frame.get());
-                // Keep FFmpeg/VPU frame transfer in this worker. The UI thread
-                // must only touch ordinary OpenCV memory; on K3, calling
-                // av_hwframe_transfer_data() from the HighGUI thread can block.
-                // BGR is needed only by the display path. Avoid the extra
-                // VPU hardware-frame transfer and CPU YUV conversion in
-                // --no-display benchmarks; otherwise this hidden work limits
-                // the capture stage even though the UI is disabled.
-                if (!a.no_display) {
-                    packet->bgr = toBgr(camera, hw_frame, packet->width, packet->height);
-                    if (!packet->bgr) throw std::runtime_error("decoded frame transfer/YUV conversion failed");
-                }
+                packet->prep = pre.preprocess(*packet->nv12);
                 if (!a.dump_input.empty() && packet->id == 0) {
                     std::ofstream dump(a.dump_input, std::ios::binary);
                     if (!dump) throw std::runtime_error("cannot open --dump-input path");
@@ -385,7 +364,6 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        preprocess_done.store(true);
         prepared_queue.close();
     });
 
@@ -401,7 +379,7 @@ int main(int argc, char** argv) {
                 result->id = packet->id;
                 result->width = packet->width;
                 result->height = packet->height;
-                result->bgr = packet->bgr;
+                result->nv12 = packet->nv12;
                 result->detections = detector.infer(packet->prep.data->data(), packet->prep.data->size(), a.conf,
                                                      packet->prep.scale, packet->prep.pad_x, packet->prep.pad_y,
                                                      packet->width, packet->height);
@@ -440,16 +418,17 @@ int main(int argc, char** argv) {
 
         const auto t0 = Clock::now();
         if (!a.no_display) {
-            auto bgr = item->bgr;
-            if (bgr) {
-                draw_detections(*bgr, item->detections);
+            cv::Mat bgr;
+            if (item->nv12 && !item->nv12->empty()) {
+                cv::cvtColor(*item->nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+                draw_detections(bgr, item->detections);
                 const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
                 const double fps = elapsed > 0.0 ? shown / elapsed : 0.0;
-                cv::putText(*bgr, "DISPLAY " + std::to_string(static_cast<int>(fps)) +
+                cv::putText(bgr, "DISPLAY " + std::to_string(static_cast<int>(fps)) +
                                       " FPS  DET " + std::to_string(item->detections.size()),
                             {10, 28}, cv::FONT_HERSHEY_SIMPLEX, .75,
                             {0, 255, 255}, 2, cv::LINE_AA);
-                cv::imshow("yolo26-k3", *bgr);
+                cv::imshow("yolo26-k3", bgr);
                 const int key = cv::waitKey(1) & 0xff;
                 if (key == 'q' || key == 27) abort.store(true);
             } else {
@@ -481,13 +460,17 @@ int main(int argc, char** argv) {
         if (abort.load()) break;
     }
 
-    // Ctrl-C/q/exception: stop capture and wake all stages. Normal max-frames
-    // drains both queues before reaching this point.
-    if (abort.load()) {
-        prepared_queue.close();
-        result_queue.close();
-        camera.close();
-    }
+    // Ctrl-C/q/exception: request all stages to stop and wake queue waiters.
+    // Do not call VideoCapture::release() while the producer may still be in
+    // VideoCapture::read(). OpenCV's GStreamer backend is not safe for a
+    // concurrent read()/release(); on K3 this can leave spacemitdec's VPU
+    // output queue in an invalid state (queueBuffer EINVAL) or block teardown.
+    // The producer owns read(), so let it leave read() and join it first, then
+    // release the capture from this thread.
+    camera_stop.store(true);
+    abort.store(true);
+    prepared_queue.close();
+    result_queue.close();
     if (preprocess_thread.joinable()) preprocess_thread.join();
     if (inference_thread.joinable()) inference_thread.join();
     camera.close();
