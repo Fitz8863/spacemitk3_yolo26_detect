@@ -67,7 +67,7 @@ export XDG_RUNTIME_DIR=/run/user/1000
 
 - `--model PATH`：ONNX 模型，默认 `models/best.q.onnx`；
 - `--camera N` / `--device PATH`：摄像头节点；
-- `--width N --height N --fps N`：输入规格；请求 25fps 失败时，程序会尝试 24fps；
+- `--width N --height N --fps N`：输入规格；C920 在 1280x720 下请求 25fps 时直接使用摄像头实际支持的 24fps，避免先创建失败的解码 pipeline；
 - `--conf FLOAT`：置信度阈值，默认 `0.25`；
 - `--queue-depth N`：推理和显示队列深度，满时丢弃旧帧并取最新帧，范围 1..8；
 - `--focus N`：关闭自动对焦后设置固定焦距，默认 `0`；`-1` 不修改；
@@ -86,7 +86,7 @@ export XDG_RUNTIME_DIR=/run/user/1000
 2. 单独的推理线程调用 SpaceMIT EP；
 3. 主线程负责最新推理结果、NV12 转 BGR、画框和 HighGUI 事件循环。
 
-`appsink drop=true max-buffers=1` 与应用层有限队列共同限制延迟。读取后会立即 `clone()` 成应用自有的 NV12，避免长期持有 appsink/VPU buffer 导致 `spacemitdec` 无法回收输出 buffer。
+`appsink max-buffers=1 leaky-type=downstream` 与应用层有限队列共同限制延迟；读取线程退出并 join 后才释放 VideoCapture，避免与 `read()` 并发销毁 GStreamer/MPP。读取后会立即 `clone()` 成应用自有的 NV12，避免长期持有 appsink/VPU buffer 导致 `spacemitdec` 无法回收输出 buffer。
 
 当前没有使用 `videoconvert ! video/x-raw,format=BGR`：在本板已验证的 GStreamer 环境中，该路径不稳定；因此只在显示阶段使用 OpenCV `cv::cvtColor(..., COLOR_YUV2BGR_NV12)`。
 
@@ -103,9 +103,9 @@ export XDG_RUNTIME_DIR=/run/user/1000
 
 - OpenCV 4.10，GStreamer backend 可用；
 - `spacemitdec` 可用，MJPEG 硬件解码输出 NV12；
-- OpenCV GStreamer pipeline 可以打开 `/dev/video1`，1280x720 请求 25fps 时实际回退到 24fps；
+- OpenCV GStreamer pipeline 可以打开 `/dev/video1`；C920 的 1280x720 请求 25fps 会直接采用实际支持的 24fps，不再先创建 25fps 失败 pipeline；
 - OpenCL GPU 为 PowerVR B-Series BXM-4-64；
 - SpaceMIT EP 模型自测可通过；
-- 本分支在板端成功编译。
+- 本分支在板端成功编译；重启后用 30 帧和 3 次 300 帧无显示测试通过。
 
 还需要在最终提交前用最新 `clone()` 修复重新做一次长时间端到端测试；模型检测结果需以实际摄像头画面为准。

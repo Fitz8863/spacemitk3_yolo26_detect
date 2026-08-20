@@ -65,9 +65,15 @@ bool GstreamerMjpegCamera::open(int camera_index, const std::string& device,
     }
     if (!configureControls()) return false;
 
-    // The C920 advertises 24 fps rather than an exact 25 fps mode at 1280x720.
-    // Try the requested caps first, then the camera's nearest advertised mode.
-    const int candidates[] = {requested_fps_, requested_fps_ == 25 ? 24 : 0};
+    // The C920 advertises 24 fps, not an exact 25 fps mode, at 1280x720.
+    // Do not create a known-invalid spacemitdec pipeline first: on K3 that
+    // failed negotiation can leave the MPP/VPU decoder teardown path in a bad
+    // state before the successful retry is created. For this known mode, go
+    // directly to the advertised rate. Other requests still get one fallback
+    // attempt only when it is explicitly useful.
+    const bool c920_720p25 = width_ == 1280 && height_ == 720 && requested_fps_ == 25;
+    const int candidates[] = {c920_720p25 ? 24 : requested_fps_,
+                              (!c920_720p25 && requested_fps_ == 25) ? 24 : 0};
     for (int candidate : candidates) {
         if (candidate <= 0) continue;
         // NV12 is intentional: asking for BGR makes videoconvert run in this
@@ -79,9 +85,17 @@ bool GstreamerMjpegCamera::open(int camera_index, const std::string& device,
                     ",framerate=" + std::to_string(candidate) + "/1 ! "
                     "spacemitdec code-type=9 ! "
                     "video/x-raw,format=NV12 ! "
-                    "appsink drop=true max-buffers=1 enable-last-sample=false sync=false";
+                    "appsink max-buffers=1 leaky-type=downstream "
+                    "enable-last-sample=false sync=false";
         std::cerr << "Opening OpenCV GStreamer pipeline: " << pipeline_ << "\n";
-        if (capture_.open(pipeline_, cv::CAP_GSTREAMER)) {
+        // CAP_PROP_READ_TIMEOUT_MSEC is open-only for the GStreamer backend.
+        // Without passing it here, read() can block forever when v4l2src,
+        // spacemitdec, or appsink stops producing buffers; that prevents the
+        // producer thread from observing SIGINT and makes shutdown look hung.
+        const std::vector<int> open_params = {
+            cv::CAP_PROP_READ_TIMEOUT_MSEC, 1000
+        };
+        if (capture_.open(pipeline_, cv::CAP_GSTREAMER, open_params)) {
             cv::Mat first;
             if (capture_.read(first) && !first.empty() && first.type() == CV_8UC1 &&
                 first.cols == width_ && first.rows == height_ * 3 / 2) {
@@ -99,7 +113,10 @@ bool GstreamerMjpegCamera::open(int camera_index, const std::string& device,
 }
 
 bool GstreamerMjpegCamera::read(cv::Mat& nv12, int timeout_ms) {
-    (void)timeout_ms; // VideoCapture/appsink performs the blocking wait.
+    // CAP_PROP_READ_TIMEOUT_MSEC is configured when the pipeline is opened;
+    // OpenCV exposes it as an open-only parameter. Keep this argument for API
+    // compatibility and document that the effective timeout is 1000 ms.
+    (void)timeout_ms;
     nv12.release();
     if (!capture_.isOpened()) return false;
     cv::Mat captured;

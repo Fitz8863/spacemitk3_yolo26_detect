@@ -284,7 +284,6 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> abort{false};
-    std::atomic<bool> preprocess_done{false};
     std::atomic<bool> inference_done{false};
     std::atomic<bool> camera_stop{false};
     FrameQueue<PreparedFrame> prepared_queue(a.queue_depth);
@@ -334,7 +333,6 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        preprocess_done.store(true);
         prepared_queue.close();
     });
 
@@ -431,11 +429,15 @@ int main(int argc, char** argv) {
         if (abort.load()) break;
     }
 
-    // Ctrl-C/q/exception: stop capture and wake all stages. Normal max-frames
-    // drains both queues before reaching this point. Stop the capture producer
-    // before joining it, avoiding a release while VideoCapture is in read().
+    // Ctrl-C/q/exception: request all stages to stop and wake queue waiters.
+    // Do not call VideoCapture::release() while the producer may still be in
+    // VideoCapture::read(). OpenCV's GStreamer backend is not safe for a
+    // concurrent read()/release(); on K3 this can leave spacemitdec's VPU
+    // output queue in an invalid state (queueBuffer EINVAL) or block teardown.
+    // The producer owns read(), so let it leave read() and join it first, then
+    // release the capture from this thread.
     camera_stop.store(true);
-    camera.close();
+    abort.store(true);
     prepared_queue.close();
     result_queue.close();
     if (preprocess_thread.joinable()) preprocess_thread.join();
