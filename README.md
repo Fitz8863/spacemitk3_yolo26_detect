@@ -64,6 +64,7 @@ export XDG_RUNTIME_DIR=/run/user/1000
   --camera 1 \
   --width 1280 --height 720 --fps 25 \
   --intra-threads 4 \
+  --ep-affinity "8;9;10;11" \
   --queue-depth 3 \
   --conf 0.05
 ```
@@ -97,6 +98,10 @@ zoom_absolute = 181
 
 可用参数覆盖：`--focus N` 固定手动对焦，`--zoom N` 设置绝对变焦；传入
 `-1` 表示不修改对应控制项。
+
+`--intra-threads N` 设置 SpaceMIT EP 推理线程数；可选的
+`--ep-affinity LIST` 将这些线程绑定到指定 CPU 核，例如 `8;9;10;11`。
+核 ID 数量必须等于 `--intra-threads`。
 
 ## 流水线和队列
 
